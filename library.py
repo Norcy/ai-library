@@ -1,5 +1,6 @@
 """南图预借客户端：只使用公开前端已观察到的正常读者业务请求。"""
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -7,15 +8,26 @@ import re
 import subprocess
 import sys
 import time
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from urllib.error import HTTPError, URLError
 
 BASE = 'https://yjk.nslib.cn:8988'
 AUTH = 'https://www.szlib.org.cn/auth/oauth/authorize?client_id=nsapi&grant_type=authorization_code&scope=app&redirect_uri=https%3A%2F%2Fyjk.nslib.cn%3A8988%2FreserveLogin&response_type=code'
+CITY = 'https://www.szlib.org.cn'
+PICKUP_AUTH = CITY + '/auth/oauth/authorize?' + urlencode({
+    'client_id': 't1', 'grant_type': 'authorization_code', 'scope': 'app',
+    'redirect_uri': CITY + '/MyLibrary/Reader-Access.jsp', 'response_type': 'code',
+    'eventsite': 'WWW-044005',
+})
 HOME = Path(os.environ.get('LIBRARY_STATE_DIR', Path.home()/'.shenzhen-library-ai'))
+PICKUP_SESSION = HOME / 'pickup-session.json'
 
 class LibraryError(Exception): pass
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 def private_write(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -28,7 +40,7 @@ def read_state():
     try: return json.loads((HOME/'session.json').read_text(encoding='utf-8'))
     except (OSError, ValueError): raise LibraryError('没有有效登录记录，请运行 login。') from None
 
-def login(use_keychain=False):
+def login(use_keychain=False, pickup=False):
     try: from playwright.sync_api import Error as PlaywrightError, sync_playwright
     except ImportError: raise LibraryError('请先安装 playwright 和 Chromium（见 README）。') from None
     with sync_playwright() as p:
@@ -36,7 +48,7 @@ def login(use_keychain=False):
         try:
             context = browser.new_context()
             page = context.new_page()
-            page.goto(AUTH, wait_until='domcontentloaded', timeout=60000)
+            page.goto(PICKUP_AUTH if pickup else AUTH, wait_until='domcontentloaded', timeout=60000)
             if use_keychain:
                 # 只在统一认证站点填写钥匙串凭据，避免页面跳转后把读者密码交给其他站点。
                 target = urlparse(page.url)
@@ -63,7 +75,17 @@ def login(use_keychain=False):
             while time.monotonic()<deadline:
                 if page.is_closed(): raise LibraryError('登录页面已关闭。')
                 parsed = urlparse(page.url)
-                if parsed.scheme=='https' and parsed.netloc=='yjk.nslib.cn:8988':
+                if pickup:
+                    # 全市目录与南图快递使用不同会话，避免把南图令牌发给统一目录。
+                    for cookie in context.cookies([CITY + '/opac/']):
+                        if cookie['name'] == 'accessToken_szlib' and cookie['value']:
+                            token = cookie['value']
+                            result = pickup_request('/opacservice/tokenLogin', {'token': token, 'client_id': 't1'})
+                            if not result.get('readerno'):
+                                raise LibraryError('图书馆之城未确认登录，请重新登录。')
+                            private_write(PICKUP_SESSION, {'token': token})
+                            return {'logged_in': True, 'service': '图书馆之城'}
+                elif parsed.scheme=='https' and parsed.netloc=='yjk.nslib.cn:8988':
                     try: info = page.evaluate('JSON.parse(localStorage.getItem("userInfo") || "{}")')
                     except Exception: info = {}
                     if info.get('flag') and info.get('token'):
@@ -79,7 +101,6 @@ def login(use_keychain=False):
 class Client:
     def __init__(self, state=None): self.state=state or {}
     def request(self, path, *, method='GET', query=None, body=None):
-        from urllib.parse import urlencode
         if not path.startswith('/') or path.startswith('//'): raise LibraryError('非法接口路径')
         url=BASE+'/api'+path
         if query: url+='?'+urlencode(query)
@@ -92,9 +113,6 @@ class Client:
             headers['Content-Type']='application/json'; payload=json.dumps(body,ensure_ascii=False).encode()
         req=Request(url,data=payload,headers=headers,method=method)
         # 禁止重定向，避免把认证信息转发到意外主机。
-        from urllib.request import build_opener, HTTPRedirectHandler
-        class NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self,*args,**kwargs): return None
         try:
             with build_opener(NoRedirect).open(req,timeout=20) as response: result=json.load(response)
         except (OSError, ValueError, HTTPError, URLError) as exc:
@@ -125,6 +143,85 @@ class Client:
     def submit(self, reader, address, item):
         body={'readerId':reader['readerId'],'library':'044006','readerCardNo':reader['cardNo'],'addressId':address['addressId'],'data':[{'cartId':item['cartId'],'recordId':item['recordId'],'name':item['title']}]}
         return self.request('/mine/order/submit',method='POST',body=body)
+
+
+def pickup_request(path, query):
+    url = CITY + '/api' + path + '?' + urlencode(query)
+    # 官网把读者令牌放在查询参数，只访问统一目录原站，并屏蔽可能包含 URL 的异常详情。
+    request = Request(url, headers={'Accept': 'application/json', 'Referer': CITY + '/opac/', 'User-Agent': 'Mozilla/5.0'})
+    try:
+        with build_opener(NoRedirect).open(request, timeout=20) as response:
+            return json.load(response)
+    except HTTPError as error:
+        if error.code in (401, 403):
+            raise LibraryError('图书馆之城会话无法使用，请运行 login --pickup。') from None
+        raise LibraryError(f'图书馆之城查询失败（HTTP {error.code}）。') from None
+    except (OSError, ValueError):
+        raise LibraryError('图书馆之城查询失败，请稍后重试。') from None
+
+
+def pickup_search(keyword, page):
+    result = pickup_request('/opacservice/getQueryResult', {
+        'v_index': 'all', 'v_value': keyword, 'library': 'all', 'v_tablearray': 'bibliosm,',
+        'pageNum': 10, 'v_page': page, 'client_id': 't1',
+    })['data']
+    return {
+        'total': result['numFound'], 'page': page,
+        'books': [
+            {'recordId': row['recordid'], 'title': row['title'], 'author': row.get('author'), 'isbn': row.get('isbn')}
+            for row in result.get('docs', [])
+        ],
+    }
+
+
+def pickup_preview(record_id, point_id=None):
+    query = {'metaTable': 'bibliosm', 'metaId': record_id, 'library': 'all', 'client_id': 't1'}
+    detail = pickup_request('/opacservice/getBookDetail', query)
+    holdings = pickup_request('/opacservice/getpreholding', query)
+    if 'districtList' not in holdings:
+        raise LibraryError('未能获取馆藏，无法核对可外借状态。')
+    groups = holdings.get('CanLoanBook', [])
+    if isinstance(groups, dict):
+        # 官网将单个可外借网点返回为对象，多个网点返回为数组，统一按馆藏地点计数。
+        groups = [groups]
+    locations = Counter(
+        (group['serviceaddrnotes'], item['local'])
+        for group in groups for item in group['recordList']
+        if '暂不外借' not in item['local']
+    )
+    try:
+        token = json.loads(PICKUP_SESSION.read_text(encoding='utf-8'))['token']
+    except (OSError, ValueError, KeyError):
+        raise LibraryError('请先运行 login --pickup，登录后才能查询该书可选的取书点。') from None
+    availability = pickup_request('/requestservice/getReserveAddrList', {
+        'metatable': '80000002', 'metaid': record_id, 'access_token': token, 'local': '', 'loanAddrList': '',
+    })
+    # 馆内可外借与配送到取书点由不同接口判断；只有官网返回的地点可进入自取预览。
+    points = [
+        {'id': point['id'], 'name': point['name'], 'district': area['name'],
+         'address': point['address'], 'serviceTime': point['serviceTime']}
+        for area in availability.get('selfLib', []) for point in area['serviceaddr']
+    ]
+    preview = {
+        'book': {'recordId': record_id, 'title': detail['title'], 'author': detail['author'], 'isbn': detail['isbn']},
+        'borrowableHoldings': [
+            {'library': name, 'location': location, 'count': count} for (name, location), count in locations.items()
+        ],
+        'pickupAvailable': availability['result'] == 'success' and bool(points),
+        'submitted': False,
+    }
+    if not preview['pickupAvailable']:
+        preview['reason'] = availability.get('message', '官网没有返回可选取书点。')
+        return preview
+    if point_id is None:
+        preview['pickupPoints'] = points
+        return preview
+    for point in points:
+        if point['id'] == point_id:
+            preview['selectedPickupPoint'] = point
+            return preview
+    raise LibraryError('该取书点不在官网为此书返回的可选名单中。')
+
 
 def select_book(data, keyword, record_id=None):
     rows=data.get('data',[])
@@ -184,16 +281,28 @@ def borrow(client, keyword, record_id=None, execute=False, state_dir=HOME):
         raise
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description='AI 南图预借工具')
+    parser=argparse.ArgumentParser(description='南图预借与深圳图书馆之城自取预览')
     sub=parser.add_subparsers(dest='cmd',required=True)
     s=sub.add_parser('search'); s.add_argument('keyword'); s.add_argument('--page',type=int,default=1)
     d=sub.add_parser('detail'); d.add_argument('record_id',type=int)
-    sub.add_parser('login').add_argument('--keychain', action='store_true', help='从 macOS MyAPIKey 读取南图登录凭据')
+    login_args = sub.add_parser('login')
+    login_args.add_argument('--keychain', action='store_true', help='从 macOS MyAPIKey 读取读者登录凭据')
+    login_args.add_argument('--pickup', action='store_true', help='登录深圳图书馆之城，查询自取网点')
+    pickup_search_args = sub.add_parser('pickup-search', help='查询图书馆之城的纸本馆藏目录')
+    pickup_search_args.add_argument('keyword')
+    pickup_search_args.add_argument('--page', type=int, default=1)
+    pickup_preview_args = sub.add_parser('pickup-preview', help='查询馆藏和取书点，预览自取')
+    pickup_preview_args.add_argument('record_id', type=int)
+    pickup_preview_args.add_argument('--point')
     sub.add_parser('check-login')
     b=sub.add_parser('borrow'); b.add_argument('keyword',nargs='?',default=''); b.add_argument('--record-id',type=int); b.add_argument('--submit',action='store_true',help='真实提交借阅订单；须获得用户明确授权')
     args=parser.parse_args(argv)
     try:
-        if args.cmd=='login': result=login(args.keychain)
+        if args.cmd=='login': result=login(args.keychain, args.pickup)
+        elif args.cmd == 'pickup-search':
+            result = pickup_search(args.keyword, args.page)
+        elif args.cmd == 'pickup-preview':
+            result = pickup_preview(args.record_id, args.point)
         elif args.cmd=='search': result=Client().search(args.keyword,args.page)
         elif args.cmd=='detail': result=Client().detail(args.record_id)
         elif args.cmd=='check-login': Client(read_state()).reader(); result={'logged_in':True}
