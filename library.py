@@ -3,6 +3,8 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from hashlib import sha256
+from html import unescape
 import json
 import os
 from pathlib import Path
@@ -143,9 +145,13 @@ class Client:
     def recent_orders(self):
         return self.request('/mine/order/itemList', query={'page': 1})['data'] or []
 
-    def submit(self, reader, address, item):
-        body={'readerId':reader['readerId'],'library':'044006','readerCardNo':reader['cardNo'],'addressId':address['addressId'],'data':[{'cartId':item['cartId'],'recordId':item['recordId'],'name':item['title']}]}
-        return self.request('/mine/order/submit',method='POST',body=body)
+    def submit(self, reader, address, items):
+        body = {
+            'readerId': reader['readerId'], 'library': '044006', 'readerCardNo': reader['cardNo'],
+            'addressId': address['addressId'],
+            'data': [{'cartId': item['cartId'], 'recordId': item['recordId'], 'name': item['title']} for item in items],
+        }
+        return self.request('/mine/order/submit', method='POST', body=body)
 
 
 def pickup_request(path, query):
@@ -370,47 +376,103 @@ def select_address(addresses):
     if not defaults and len(addresses)==1: return addresses[0]
     raise LibraryError('没有唯一默认收货地址，请在南图预借平台设置。')
 
-def borrow(client, keyword, record_id=None, execute=False, state_dir=HOME):
-    # 显式书目ID可从搜索结果取得；再从详情读取书名及ISBN，避免误借同名书。
-    book=client.detail(record_id)['bookInfo'] if record_id is not None else select_book(client.search(keyword),keyword)
-    summary={'title':book['title'],'isbn':book['isbn'],'recordId':book['recordId']}
-    if not execute: return {'mode':'preview','book':summary,'submitted':False}
-    reader=client.reader(); address=select_address(client.addresses())
-    previous_orders = {order['billNo'] for order in client.recent_orders()}
-    # 持久化防重复；提交前独占创建。任何不确定结果均保留记录，不自动再次提交。
-    import hashlib
-    key=hashlib.sha256(f"{reader['readerId']}:{book['recordId']}".encode()).hexdigest()
-    journal=state_dir/'orders'/f'{key}.json'; journal.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+def borrow(client, keyword, record_id=None, execute=False, state_dir=HOME, *, record_ids=()):
+    ids = (record_id,) if record_id is not None else record_ids
+    if ids:
+        if len(ids) > 6 or len(set(ids)) != len(ids):
+            raise LibraryError('一次可预借最多 6 册，每个书目编号只填一次。')
+        # 用详情确认书名和 ISBN，避免同名书或分卷选错。
+        books = [client.detail(book_id)['bookInfo'] for book_id in ids]
+    else:
+        books = [select_book(client.search(keyword), keyword)]
+    summary = [{key: book[key] for key in ('title', 'isbn', 'recordId')} for book in books]
+    payload = {'book': summary[0]} if len(summary) == 1 else {'books': summary}
+    if not execute:
+        return {'mode': 'preview', **payload, 'submitted': False}
+
+    def edition(book):
+        # 书车和订单用同一版本的书名与 ISBN 核对，兼容订单中的实体编码和 ISBN 连字符。
+        return unescape(book['title']), re.sub(r'[^0-9Xx]', '', book['isbn'].split('#')[0]).upper()
+
+    expected = {edition(book): book for book in summary}
+    if len(expected) != len(summary):
+        raise LibraryError('选中的书目包含同一版本，请保留一个。')
+    reader = client.reader()
+    address = select_address(client.addresses())
+    before = client.recent_orders()
+    if any(edition(item) in expected for order in before if str(order['orderStatus']) in ('0', '1')
+           for item in order['orderItemInfos']):
+        raise LibraryError('选中的书已有待受理或已受理的订单，请先核对官网。')
+    previous_bills = {order['billNo'] for order in before}
+    journals = {}
+    started = False
+    folder = state_dir / 'orders'
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        fd=os.open(journal,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
-    except FileExistsError: raise LibraryError('已有该图书提交记录或未确认请求，请在官方订单中核实，避免重复借阅。') from None
-    with os.fdopen(fd,'w',encoding='utf-8') as f: json.dump({'status':'pending','book':summary},f,ensure_ascii=False)
-    try:
-        items=[r for r in client.cart() if str(r['recordId'])==str(book['recordId'])]
-        if not items:
-            client.add(book)
-            items=[r for r in client.cart() if str(r['recordId'])==str(book['recordId'])]
-        if len(items)!=1 or items[0].get('status') in (0,'0'):
-            raise LibraryError('书车中没有唯一可选图书，停止提交。')
-        result=client.submit(reader,address,items[0])
-        if not isinstance(result,dict): raise LibraryError('订单返回格式异常，请核实官网订单。')
-        outcome=result.get('result'); success=result.get('successList') or []
-        confirmed = False
-        if outcome == 'success' and len(success) == 1:
-            # 提交回执只显示成功书目，需从官网订单列表找到新增的同版本订单，避免把旧订单当成本次结果。
-            matches = [
-                order for order in client.recent_orders()
-                if order['billNo'] not in previous_orders and any(
-                    item['title'] == book['title'] and item['isbn'].split('#')[0] == book['isbn'].split('#')[0]
-                    for item in order['orderItemInfos']
-                )
-            ]
-            confirmed = len(matches) == 1
-        private_write(journal,{'status':'confirmed' if confirmed else 'needs_review','book':summary,'result':outcome})
-        return {'book':summary,'submitted':confirmed,'result':outcome,'message':result.get('message'),'failList':result.get('failList',[])}
-    except Exception:
-        # 不删除 pending：网络超时也可能已受理。
-        raise
+        # 每册独占记录沿用单册的路径；合单与单册同时执行也不会重复提交同一本书。
+        for book in summary:
+            key = sha256(f"{reader['readerId']}:{book['recordId']}".encode()).hexdigest()
+            journal = folder / f'{key}.json'
+            try:
+                fd = os.open(journal, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                raise LibraryError('选中的书已有提交记录，请先在官网核实，避免重复借阅。') from None
+            journals[edition(book)] = journal
+            with os.fdopen(fd, 'w', encoding='utf-8') as file:
+                json.dump({'status': 'pending', 'book': book}, file, ensure_ascii=False)
+        selected = {str(book['recordId']) for book in summary}
+        cart = client.cart()
+        present = {str(item['recordId']) for item in cart}
+        if selected - present:
+            for book in books:
+                if str(book['recordId']) not in present:
+                    client.add(book)
+            cart = client.cart()
+        items = [item for item in cart if str(item['recordId']) in selected]
+        if len(items) != len(selected) or {str(item['recordId']) for item in items} != selected or any(
+            item.get('status') in (0, '0') for item in items
+        ):
+            raise LibraryError('选中的书没有全部进入可提交的书车，预借已停止。')
+        started = True
+        try:
+            result = client.submit(reader, address, items)
+        except LibraryError:
+            # 提交回执失败可能已受理，只查询官网订单，避免重复写入。
+            result = {}
+        if not isinstance(result, dict):
+            result = {}
+        outcome = result.get('result')
+        verified = set()
+        for attempt in range(3):
+            try:
+                orders = client.recent_orders()
+            except LibraryError:
+                orders = []
+            verified.update(edition(item) for order in orders if order['billNo'] not in previous_bills
+                            and str(order['orderStatus']) != '6' for item in order['orderItemInfos'])
+            if expected.keys() <= verified or outcome in ('fail', 'failed'):
+                break
+            if attempt < 2:
+                time.sleep(0.5)
+        failures = result.get('failList') or []
+        failed_names = Counter(unescape(row['name']) for row in failures if isinstance(row, dict) and row.get('name'))
+        counts = Counter(name for name, code in expected)
+        for key, journal in journals.items():
+            if key not in verified and (outcome in ('fail', 'failed') or counts[key[0]] == failed_names[key[0]]):
+                journal.unlink()
+            else:
+                status = 'confirmed' if key in verified else 'needs_review'
+                private_write(journal, {'status': status, 'book': expected[key], 'result': outcome})
+        response = {**payload, 'submitted': expected.keys() <= verified, 'result': outcome,
+                    'message': result.get('message'), 'failList': failures}
+        if len(summary) > 1:
+            response['confirmedBooks'] = [book for key, book in expected.items() if key in verified]
+        return response
+    finally:
+        if not started:
+            for journal in journals.values():
+                journal.unlink()
+
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description='南图预借与深圳图书馆之城网点自取')
@@ -434,7 +496,7 @@ def main(argv=None):
     pickup_submit_args.add_argument('--point', required=True)
     sub.add_parser('pickup-cancel', help='取消指定书目的一条待受理预借').add_argument('record_id', type=int)
     sub.add_parser('check-login')
-    b=sub.add_parser('borrow'); b.add_argument('keyword',nargs='?',default=''); b.add_argument('--record-id',type=int); b.add_argument('--submit',action='store_true',help='真实提交借阅订单；须获得用户明确授权')
+    b=sub.add_parser('borrow'); b.add_argument('keyword',nargs='?',default=''); b.add_argument('--record-id', type=int, action='append', help='可重复指定多个书目编号以合单'); b.add_argument('--submit',action='store_true',help='真实提交借阅订单；须获得用户明确授权')
     args=parser.parse_args(argv)
     try:
         if args.cmd=='login': result=login(args.keychain, args.pickup)
@@ -453,7 +515,7 @@ def main(argv=None):
         elif args.cmd=='check-login': Client(read_state()).reader(); result={'logged_in':True}
         else:
             if not args.keyword and args.record_id is None: raise LibraryError('必须提供书名、ISBN或书目ID。')
-            result=borrow(Client(read_state()) if args.submit else Client(),args.keyword,args.record_id,args.submit)
+            result=borrow(Client(read_state()) if args.submit else Client(), args.keyword, execute=args.submit, record_ids=args.record_id or ())
         print(json.dumps(result,ensure_ascii=False,indent=2)); return 0
     except (LibraryError,KeyError,TypeError,ValueError,OSError) as e:
         print(json.dumps({'error':str(e) if isinstance(e,LibraryError) else '响应格式或本地状态异常；请核实平台状态。'},ensure_ascii=False),file=sys.stderr); return 1

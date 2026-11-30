@@ -6,7 +6,7 @@
 **当前不是可验收的成品。** 南图快递预借仅完成搜索/详情联网验证；登录、书车、真实订单仍未端到端验证。深圳图书馆之城已实测预借、查询及取消，支持查询馆藏和实时取书点。不能把书目存在当作可借库存，也不能把 HTTP 200 当作订单成功。
 
 ## 当前实现
-- `library.py`：Python CLI（search/detail/login/check-login/borrow）。登录使用 Playwright，读取南图正常 OAuth 会话；请求用标准库。borrow 默认预览，--submit 才写入；单书、默认地址、书车去重、本地提交日志防止不确定时重复下单。
+- `library.py`：Python CLI（search/detail/login/check-login/borrow）。登录使用 Playwright，读取南图正常 OAuth 会话；请求用标准库。borrow 默认预览，--submit 才写入；单册或多册合单、使用已保存地址、书车去重、本地提交记录防止不确定时重复下单。
 - README.md 有运行指令；AGENTS.md 有 AI 执行要求。
 - `python -m unittest discover -s tests -v`：13 项本地模拟测试通过，不验证线上订单。
 - 暂不额外开发 MCP server：CLI 已足够供具备终端的 AI 调用；先打通真实借书再决定封装。

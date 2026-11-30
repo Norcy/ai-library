@@ -28,3 +28,14 @@ python3 library.py pickup-cancel 书目编号
 ```
 
 待受理或文献准备中的申请可由读者取消。提交结果不明时，先查官网预借记录。确认没有有效申请后，才可删除本地 `pickup-orders/书目编号.pending` 标记并重试。该目录在 `LIBRARY_STATE_DIR` 下，默认位于 `~/.shenzhen-library-ai`。
+
+## 南图快递到家
+
+用 `find` 返回的南图书目编号预览。指定多册时，会用账号保存的同一个收货地址合单，提交后逐册核对官网记录。
+
+```sh
+python3 library.py borrow --record-id 书目编号一 --record-id 书目编号二
+python3 library.py borrow --record-id 书目编号一 --record-id 书目编号二 --submit
+```
+
+`--submit` 会真实预借。只有需要寄送时才使用。部分成功时请查看 `confirmedBooks` 和官网失败原因。
