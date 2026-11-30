@@ -97,6 +97,9 @@ class Client:
             if not chunk: break
         raise LibraryError('无法读取完整书车，停止以防重复下单。')
     def add(self, book): return self.request('/cart/shoppingCart/add',method='POST',body={'isbn':book['isbn'],'recordId':book['recordId']})
+    def recent_orders(self):
+        return self.request('/mine/order/itemList', query={'page': 1})['data'] or []
+
     def submit(self, reader, address, item):
         body={'readerId':reader['readerId'],'library':'044006','readerCardNo':reader['cardNo'],'addressId':address['addressId'],'data':[{'cartId':item['cartId'],'recordId':item['recordId'],'name':item['title']}]}
         return self.request('/mine/order/submit',method='POST',body=body)
@@ -122,6 +125,7 @@ def borrow(client, keyword, record_id=None, execute=False, state_dir=HOME):
     summary={'title':book['title'],'isbn':book['isbn'],'recordId':book['recordId']}
     if not execute: return {'mode':'preview','book':summary,'submitted':False}
     reader=client.reader(); address=select_address(client.addresses())
+    previous_orders = {order['billNo'] for order in client.recent_orders()}
     # 持久化防重复；提交前独占创建。任何不确定结果均保留记录，不自动再次提交。
     import hashlib
     key=hashlib.sha256(f"{reader['readerId']}:{book['recordId']}".encode()).hexdigest()
@@ -140,7 +144,17 @@ def borrow(client, keyword, record_id=None, execute=False, state_dir=HOME):
         result=client.submit(reader,address,items[0])
         if not isinstance(result,dict): raise LibraryError('订单返回格式异常，请核实官网订单。')
         outcome=result.get('result'); success=result.get('successList') or []
-        confirmed=outcome=='success' and len(success)==1
+        confirmed = False
+        if outcome == 'success' and len(success) == 1:
+            # 提交回执只显示成功书目，需从官网订单列表找到新增的同版本订单，避免把旧订单当成本次结果。
+            matches = [
+                order for order in client.recent_orders()
+                if order['billNo'] not in previous_orders and any(
+                    item['title'] == book['title'] and item['isbn'].split('#')[0] == book['isbn'].split('#')[0]
+                    for item in order['orderItemInfos']
+                )
+            ]
+            confirmed = len(matches) == 1
         private_write(journal,{'status':'confirmed' if confirmed else 'needs_review','book':summary,'result':outcome})
         return {'book':summary,'submitted':confirmed,'result':outcome,'message':result.get('message'),'failList':result.get('failList',[])}
     except Exception:
