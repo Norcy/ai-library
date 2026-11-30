@@ -1,5 +1,19 @@
 # AI Library
 
+## 安装
+
+安装门槛是 Apple 芯片 Mac、macOS 14 或更高版本以及网络连接。发布 ZIP 内附安装说明和可选的 Codex Skill，使用者无需访问源码仓库。
+
+开发者在装有 Python 3.13 的 macOS 上准备构建环境，再生成 `dist/` 下的安装包和 SHA-256 校验文件。
+
+```sh
+python3.13 -m venv /tmp/ai-library-release-env
+/tmp/ai-library-release-env/bin/python -m pip install -r release/requirements.txt
+AI_LIBRARY_BUILD_PYTHON=/tmp/ai-library-release-env/bin/python ./release/build-macos.sh
+```
+
+以下示例从仓库运行。已安装的使用者可把 `python3 library.py` 换成 `"$HOME/.local/bin/ai-library"`。
+
 ## 查书
 
 ```sh
