@@ -134,6 +134,8 @@ class Client:
             raise LibraryError(f'{method} 请求失败（{type(exc).__name__}）；写操作不自动重试。') from None
         if not isinstance(result,dict) or result.get('code')!=200:
             code=result.get('code') if isinstance(result,dict) else 'unknown'
+            if self.state.get('token') and code == 502:
+                raise LibraryError('南图配送会话已过期，请运行 login 重新登录。')
             raise LibraryError(f'业务请求失败（code={code}）；如已登录，请核查会话或平台服务。')
         return result.get('data')
     def search(self, keyword, page=1, size=10):
