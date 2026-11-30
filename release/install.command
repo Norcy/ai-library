@@ -38,7 +38,7 @@ fi
 ln -sfn "$version_dir/ai-library" "$command_path"
 
 if [ "${1:-}" = '--skill' ]; then
-    skill_dir="${CODEX_HOME:-$HOME/.codex}/skills/ai-library"
+    skill_dir="$HOME/.agents/skills/ai-library"
     mkdir -p "$skill_dir"
     cp "$version_dir/skill/SKILL.md" "$skill_dir/SKILL.md"
     printf '已安装可选 Skill：%s\n' "$skill_dir"

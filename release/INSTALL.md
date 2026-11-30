@@ -6,7 +6,7 @@
 /bin/sh "/路径/AI Library/install.command"
 ```
 
-要同时安装 Codex Skill，在命令末尾加 `--skill`。安装后在新对话里可以说「查《书名》在深圳哪里能借」。
+要同时安装 Codex Skill，在命令末尾加 `--skill`。安装后在本机 Codex 的新对话里可以说「查《书名》在深圳哪里能借」。
 
 ```sh
 "$HOME/.local/bin/ai-library" find '书名'
