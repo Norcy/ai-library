@@ -3,7 +3,7 @@
 ## 目标与验收
 用户只想让 AI 按书名自动找书、预借并返回真实结果；优先减少用户配置，不做续借、提醒、UI 等无关功能。期望最终只需提供读者账户并完成必要的官方身份验证。不要把密码、验证码、OAuth token 或个人地址上传 GitHub；登录应走官方页面。验证码若出现必须由本人完成。用户授权实际借指定书后才提交真实订单。
 
-**当前不是可验收的成品。** 南图快递预借仅完成搜索/详情联网验证；登录、书车、真实订单仍未端到端验证。深圳图书馆之城已实现自取预览，支持查询馆藏和实时取书点。不能把书目存在当作可借库存，也不能把 HTTP 200 当作订单成功。
+**当前不是可验收的成品。** 南图快递预借仅完成搜索/详情联网验证；登录、书车、真实订单仍未端到端验证。深圳图书馆之城已实测预借、查询及取消，支持查询馆藏和实时取书点。不能把书目存在当作可借库存，也不能把 HTTP 200 当作订单成功。
 
 ## 当前实现
 - `library.py`：Python CLI（search/detail/login/check-login/borrow）。登录使用 Playwright，读取南图正常 OAuth 会话；请求用标准库。borrow 默认预览，--submit 才写入；单书、默认地址、书车去重、本地提交日志防止不确定时重复下单。
@@ -34,7 +34,7 @@ OAuth：https://www.szlib.org.cn/auth/oauth/authorize?client_id=nsapi&grant_type
 
 - `pickup-search` 查询统一纸本目录，`pickup-preview` 查询可外借馆藏，并通过登录后的官方接口读取该版本的自取资格和可选网点。`--point` 校验并选定取书点，整个预览只读。
 - 官方目录使用 `/api/opacservice/getQueryResult`、`getBookDetail`、`getpreholding`，已登录的取书点查询使用 `/api/requestservice/getReserveAddrList`。目录的馆藏状态和自取资格分别读取。
-- `login --pickup` 使用深圳统一认证，验证后将会话保存到本机 `pickup-session.json`。与南图快递会话分别保存。官网确认按钮会直接提交真实预借，CLI 自取只提供预览。
+- `login --pickup` 使用深圳统一认证，验证后将会话保存到本机 `pickup-session.json`。与南图快递会话分别保存。官网确认按钮会直接提交真实预借。CLI 的 `pickup-submit` 和 `pickup-cancel` 分别执行真实预借和取消，均以官网列表核对结果。已使用用户授权的测试申请验证线上提交和取消，CLI 的正式入口另以模拟响应验证。
 
 ## 下一位 AI 按此顺序执行
 1. 在能访问深圳图书馆域名的合法网络环境中重跑只读搜索、详情和 OAuth 登录入口，先解决网络问题，再要求用户登录；不要绕过验证码或访问限制。

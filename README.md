@@ -11,3 +11,12 @@ python3 library.py pickup-preview 书目编号 --point 取书点编号
 ```
 
 登录依赖 Playwright 和 Chromium。已登录且会话仍有效，可以直接预览。预览分别显示可外借馆藏和官网为该版本提供的取书点。指定取书点后会校验它是否仍在可选名单中，停在正式预借前。
+
+确认要真实预借后才使用以下命令。提交会从官网有效列表核对取书点；取消会核对有效列表及历史状态。
+
+```sh
+python3 library.py pickup-submit 书目编号 --point 取书点编号
+python3 library.py pickup-cancel 书目编号
+```
+
+待受理或文献准备中的申请可由读者取消。提交结果不明时，先查官网预借记录。确认没有有效申请后，才可删除本地 `pickup-orders/书目编号.pending` 标记并重试。该目录在 `LIBRARY_STATE_DIR` 下，默认位于 `~/.shenzhen-library-ai`。

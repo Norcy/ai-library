@@ -1,6 +1,7 @@
 """南图预借客户端：只使用公开前端已观察到的正常读者业务请求。"""
 import argparse
 from collections import Counter
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import time
 from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from urllib.error import HTTPError, URLError
+from zoneinfo import ZoneInfo
 
 BASE = 'https://yjk.nslib.cn:8988'
 AUTH = 'https://www.szlib.org.cn/auth/oauth/authorize?client_id=nsapi&grant_type=authorization_code&scope=app&redirect_uri=https%3A%2F%2Fyjk.nslib.cn%3A8988%2FreserveLogin&response_type=code'
@@ -155,9 +157,9 @@ def pickup_request(path, query):
     except HTTPError as error:
         if error.code in (401, 403):
             raise LibraryError('图书馆之城会话无法使用，请运行 login --pickup。') from None
-        raise LibraryError(f'图书馆之城查询失败（HTTP {error.code}）。') from None
+        raise LibraryError(f'图书馆之城请求失败（HTTP {error.code}）。') from None
     except (OSError, ValueError):
-        raise LibraryError('图书馆之城查询失败，请稍后重试。') from None
+        raise LibraryError('图书馆之城请求失败，请核对官网状态。') from None
 
 
 def pickup_search(keyword, page):
@@ -172,6 +174,13 @@ def pickup_search(keyword, page):
             for row in result.get('docs', [])
         ],
     }
+
+
+def pickup_token():
+    try:
+        return json.loads(PICKUP_SESSION.read_text(encoding='utf-8'))['token']
+    except (OSError, ValueError, KeyError):
+        raise LibraryError('请先运行 login --pickup 登录图书馆之城。') from None
 
 
 def pickup_preview(record_id, point_id=None):
@@ -189,10 +198,7 @@ def pickup_preview(record_id, point_id=None):
         for group in groups for item in group['recordList']
         if '暂不外借' not in item['local']
     )
-    try:
-        token = json.loads(PICKUP_SESSION.read_text(encoding='utf-8'))['token']
-    except (OSError, ValueError, KeyError):
-        raise LibraryError('请先运行 login --pickup，登录后才能查询该书可选的取书点。') from None
+    token = pickup_token()
     availability = pickup_request('/requestservice/getReserveAddrList', {
         'metatable': '80000002', 'metaid': record_id, 'access_token': token, 'local': '', 'loanAddrList': '',
     })
@@ -221,6 +227,94 @@ def pickup_preview(record_id, point_id=None):
             preview['selectedPickupPoint'] = point
             return preview
     raise LibraryError('该取书点不在官网为此书返回的可选名单中。')
+
+
+def pickup_records(token, history=False):
+    rows = []
+    page = 1
+    while True:
+        result = pickup_request('/requestservice/getReserveRequest', {
+            'access_token': token, 'allStatus': str(history).lower(), 'recordType': 'Y', 'curpage': page,
+        })
+        if result.get('result') != 'success' or not isinstance(result.get('record'), list):
+            raise LibraryError('官网未返回可核验的预借列表。')
+        batch = result['record']
+        rows.extend(batch)
+        if len(rows) >= int(result['totalno']):
+            return rows
+        if not batch:
+            raise LibraryError('官网预借列表不完整，请先在官网核实。')
+        page += 1
+
+
+def pickup_submit(record_id, point_id):
+    preview = pickup_preview(record_id, point_id)
+    if not preview['pickupAvailable']:
+        raise LibraryError(preview['reason'])
+    point = preview['selectedPickupPoint']
+    token = pickup_token()
+    # 独占记录在预借结果不明确时保留，防止并发或者再次执行造成重复预借。
+    pending = HOME / 'pickup-orders' / f'{record_id}.pending'
+    pending.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise LibraryError('这本书有未核实的提交，请先检查官网预借记录。') from None
+    os.close(fd)
+    uncertain = False
+    try:
+        if any(str(row['metaid']) == str(record_id) for row in pickup_records(token)):
+            raise LibraryError('这本书已有有效预借。')
+        deadline = (datetime.now(ZoneInfo('Asia/Shanghai')).date() + timedelta(days=7)).strftime('%Y%m%d')
+        uncertain = True
+        try:
+            result = pickup_request('/requestservice/Reservat', {
+                'access_token': token, 'metatable': '80000002', 'metaid': record_id,
+                'noteTypeValue': '00000000000', 'noteType': 'M', 'nEnddate': deadline, 'loanAddr': point_id,
+            })
+        except LibraryError:
+            # 请求超时也可能已经受理，接下来只查官网列表。
+            result = {}
+        if result.get('result') == 'fail':
+            uncertain = False
+            raise LibraryError(result.get('message') or '官网拒绝了预借。')
+        # 选点列表显示简称，申请列表可能显示完整地址，两种都能确认同一取书点。
+        for attempt in range(3):
+            matches = [row for row in pickup_records(token) if str(row['metaid']) == str(record_id)
+                       and row['loanaddr'] in (point['id'], point['name'], point['address'])]
+            if len(matches) == 1:
+                uncertain = False
+                return {'book': preview['book'], 'selectedPickupPoint': point, 'submitted': True, 'status': matches[0]['status']}
+            if attempt < 2:
+                time.sleep(0.5)
+        raise LibraryError('官网列表还未核实本次预借，请检查官网记录。')
+    finally:
+        if not uncertain:
+            pending.unlink()
+
+
+def pickup_cancel(record_id):
+    token = pickup_token()
+    matches = [row for row in pickup_records(token) if str(row['metaid']) == str(record_id)]
+    if len(matches) != 1 or matches[0]['status'] not in ('待受理', '文献准备中'):
+        raise LibraryError('没有找到唯一且可自助取消的预借。')
+    request_no = matches[0]['requestNo']
+    try:
+        result = pickup_request('/requestservice/reserveCancel', {'access_token': token, 'requestNo': request_no})
+    except LibraryError:
+        # 回执丢失时依照最新的有效列表和历史状态判定取消结果。
+        result = {}
+    if result.get('result') == 'fail':
+        raise LibraryError(result.get('message') or '官网拒绝了取消请求。')
+    for attempt in range(3):
+        active = any(row['requestNo'] == request_no for row in pickup_records(token))
+        history = next((row for row in pickup_records(token, history=True) if row['requestNo'] == request_no), {})
+        status = history.get('status', '')
+        if not active and '取消' in status:
+            return {'recordId': record_id, 'cancelled': True, 'status': status}
+        if attempt < 2:
+            time.sleep(0.5)
+    raise LibraryError('暂未从官网列表核实取消结果，请检查官网记录。')
 
 
 def select_book(data, keyword, record_id=None):
@@ -281,7 +375,7 @@ def borrow(client, keyword, record_id=None, execute=False, state_dir=HOME):
         raise
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description='南图预借与深圳图书馆之城自取预览')
+    parser=argparse.ArgumentParser(description='南图预借与深圳图书馆之城网点自取')
     sub=parser.add_subparsers(dest='cmd',required=True)
     s=sub.add_parser('search'); s.add_argument('keyword'); s.add_argument('--page',type=int,default=1)
     d=sub.add_parser('detail'); d.add_argument('record_id',type=int)
@@ -294,6 +388,10 @@ def main(argv=None):
     pickup_preview_args = sub.add_parser('pickup-preview', help='查询馆藏和取书点，预览自取')
     pickup_preview_args.add_argument('record_id', type=int)
     pickup_preview_args.add_argument('--point')
+    pickup_submit_args = sub.add_parser('pickup-submit', help='按书目和取书点提交真实预借')
+    pickup_submit_args.add_argument('record_id', type=int)
+    pickup_submit_args.add_argument('--point', required=True)
+    sub.add_parser('pickup-cancel', help='取消指定书目的一条待受理预借').add_argument('record_id', type=int)
     sub.add_parser('check-login')
     b=sub.add_parser('borrow'); b.add_argument('keyword',nargs='?',default=''); b.add_argument('--record-id',type=int); b.add_argument('--submit',action='store_true',help='真实提交借阅订单；须获得用户明确授权')
     args=parser.parse_args(argv)
@@ -303,6 +401,10 @@ def main(argv=None):
             result = pickup_search(args.keyword, args.page)
         elif args.cmd == 'pickup-preview':
             result = pickup_preview(args.record_id, args.point)
+        elif args.cmd == 'pickup-submit':
+            result = pickup_submit(args.record_id, args.point)
+        elif args.cmd == 'pickup-cancel':
+            result = pickup_cancel(args.record_id)
         elif args.cmd=='search': result=Client().search(args.keyword,args.page)
         elif args.cmd=='detail': result=Client().detail(args.record_id)
         elif args.cmd=='check-login': Client(read_state()).reader(); result={'logged_in':True}
