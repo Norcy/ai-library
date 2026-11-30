@@ -17,6 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from urllib.error import HTTPError, URLError
 from zoneinfo import ZoneInfo
 
+VERSION = '0.1.0'
 BASE = 'https://yjk.nslib.cn:8988'
 AUTH = 'https://www.szlib.org.cn/auth/oauth/authorize?client_id=nsapi&grant_type=authorization_code&scope=app&redirect_uri=https%3A%2F%2Fyjk.nslib.cn%3A8988%2FreserveLogin&response_type=code'
 CITY = 'https://www.szlib.org.cn'
@@ -49,7 +50,16 @@ def login(use_keychain=False, pickup=False):
     try: from playwright.sync_api import Error as PlaywrightError, sync_playwright
     except ImportError: raise LibraryError('请先安装 playwright 和 Chromium（见 README）。') from None
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False)
+        if getattr(sys, 'frozen', False) and not Path(p.chromium.executable_path).is_file():
+            # 发布包带浏览器驱动，首次登录只从 Playwright 官方渠道下载匹配的 Chromium。
+            print('首次登录，正在安装 Chromium。', file=sys.stderr)
+            browser_install = subprocess.run([sys.executable, '--install-browser'], stdout=sys.stderr)
+            if browser_install.returncode:
+                raise LibraryError('Chromium 未安装成功，请检查网络后重新运行 login。')
+        try:
+            browser = p.chromium.launch(headless=False)
+        except PlaywrightError:
+            raise LibraryError('Chromium 无法启动，请在桌面环境运行 login。') from None
         try:
             context = browser.new_context()
             page = context.new_page()
@@ -266,10 +276,14 @@ def pickup_preview(record_id, point_id=None):
     if point_id is None:
         preview['pickupPoints'] = points
         return preview
-    for point in points:
-        if point['id'] == point_id:
-            preview['selectedPickupPoint'] = point
-            return preview
+    matches = [point for point in points if point_id in (point['id'], point['name'])]
+    if not matches:
+        matches = [point for point in points if point_id in point['name']]
+    if len(matches) == 1:
+        preview['selectedPickupPoint'] = matches[0]
+        return preview
+    if matches:
+        raise LibraryError('取书点名称匹配多条，请指定编号：' + '、'.join(point['id'] for point in matches))
     raise LibraryError('该取书点不在官网为此书返回的可选名单中。')
 
 
@@ -314,7 +328,7 @@ def pickup_submit(record_id, point_id):
         try:
             result = pickup_request('/requestservice/Reservat', {
                 'access_token': token, 'metatable': '80000002', 'metaid': record_id,
-                'noteTypeValue': '00000000000', 'noteType': 'M', 'nEnddate': deadline, 'loanAddr': point_id,
+                'noteTypeValue': '00000000000', 'noteType': 'M', 'nEnddate': deadline, 'loanAddr': point['id'],
             })
         except LibraryError:
             # 请求超时也可能已经受理，接下来只查官网列表。
@@ -474,8 +488,23 @@ def borrow(client, keyword, record_id=None, execute=False, state_dir=HOME, *, re
                 journal.unlink()
 
 
+def order_summary(pickup=False):
+    # 移动端和 Skill 只需要书目、状态与取书点，读者资料留在官方平台。
+    if pickup:
+        return {'orders': [
+            {'recordId': row['metaid'], 'titles': [row['title']], 'status': row['status'], 'pickupPoint': row['loanaddr']}
+            for row in pickup_records(pickup_token(), history=True)
+        ]}
+    labels = {'0': '待受理', '1': '已受理', '6': '已取消'}
+    return {'orders': [
+        {'titles': [item['title'] for item in row['orderItemInfos']], 'status': labels.get(str(row['orderStatus']), str(row['orderStatus']))}
+        for row in Client(read_state()).recent_orders()
+    ]}
+
+
 def main(argv=None):
-    parser=argparse.ArgumentParser(description='南图预借与深圳图书馆之城网点自取')
+    parser=argparse.ArgumentParser(prog='ai-library', description='南图预借与深圳图书馆之城网点自取')
+    parser.add_argument('--version', action='version', version=VERSION)
     sub=parser.add_subparsers(dest='cmd',required=True)
     s=sub.add_parser('search'); s.add_argument('keyword'); s.add_argument('--page',type=int,default=1)
     d=sub.add_parser('detail'); d.add_argument('record_id',type=int)
@@ -495,6 +524,8 @@ def main(argv=None):
     pickup_submit_args.add_argument('record_id', type=int)
     pickup_submit_args.add_argument('--point', required=True)
     sub.add_parser('pickup-cancel', help='取消指定书目的一条待受理预借').add_argument('record_id', type=int)
+    orders_args = sub.add_parser('orders', help='查询读者订单摘要')
+    orders_args.add_argument('--pickup', action='store_true', help='查询网点自取记录')
     sub.add_parser('check-login')
     b=sub.add_parser('borrow'); b.add_argument('keyword',nargs='?',default=''); b.add_argument('--record-id', type=int, action='append', help='可重复指定多个书目编号以合单'); b.add_argument('--submit',action='store_true',help='真实提交借阅订单；须获得用户明确授权')
     args=parser.parse_args(argv)
@@ -512,6 +543,8 @@ def main(argv=None):
             result = pickup_cancel(args.record_id)
         elif args.cmd=='search': result=Client().search(args.keyword,args.page)
         elif args.cmd=='detail': result=Client().detail(args.record_id)
+        elif args.cmd == 'orders':
+            result = order_summary(args.pickup)
         elif args.cmd=='check-login': Client(read_state()).reader(); result={'logged_in':True}
         else:
             if not args.keyword and args.record_id is None: raise LibraryError('必须提供书名、ISBN或书目ID。')
