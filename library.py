@@ -1,6 +1,7 @@
 """南图预借客户端：只使用公开前端已观察到的正常读者业务请求。"""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import json
 import os
@@ -163,10 +164,15 @@ def pickup_request(path, query):
 
 
 def pickup_search(keyword, page):
-    result = pickup_request('/opacservice/getQueryResult', {
+    compact = re.sub(r'[-\s]', '', keyword)
+    query = {
         'v_index': 'all', 'v_value': keyword, 'library': 'all', 'v_tablearray': 'bibliosm,',
         'pageNum': 10, 'v_page': page, 'client_id': 't1',
-    })['data']
+    }
+    if re.fullmatch(r'\d{13}|\d{9}[\dXx]', compact):
+        # 统一目录的 ISBN 查询需要匹配度排序，否则结果可能包含全站书目总数。
+        query.update(v_index='isbn', v_value=compact.upper(), sortfield='ptitle', sorttype='desc')
+    result = pickup_request('/opacservice/getQueryResult', query)['data']
     return {
         'total': result['numFound'], 'page': page,
         'books': [
@@ -174,6 +180,38 @@ def pickup_search(keyword, page):
             for row in result.get('docs', [])
         ],
     }
+
+
+def find_books(keyword, page):
+    if not keyword.strip():
+        raise LibraryError('请输入书名、作者或 ISBN。')
+    def lookup(query):
+        # 两个目录都有短暂请求失败的实测记录，只读检索可以重试一次。
+        try:
+            return query(keyword.strip(), page)
+        except LibraryError:
+            time.sleep(0.5)
+        try:
+            return query(keyword.strip(), page)
+        except LibraryError as error:
+            return {'error': str(error)}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        city = pool.submit(lookup, pickup_search)
+        delivery = pool.submit(lookup, Client().search)
+        result = {'cityCatalog': city.result(), 'nanshanDeliveryCatalog': delivery.result()}
+    catalog = result['nanshanDeliveryCatalog']
+    if 'error' not in catalog:
+        result['nanshanDeliveryCatalog'] = {
+            'total': catalog['total'], 'page': page,
+            'books': [
+                {key: row[key] for key in ('recordId', 'title', 'author', 'isbn', 'publish')}
+                for row in catalog['data'] or []
+            ],
+        }
+    if all('error' in catalog for catalog in result.values()):
+        raise LibraryError('全市目录和南图配送目录都未返回结果，请稍后重试。')
+    return result
 
 
 def pickup_token():
@@ -382,6 +420,9 @@ def main(argv=None):
     login_args = sub.add_parser('login')
     login_args.add_argument('--keychain', action='store_true', help='从 macOS MyAPIKey 读取读者登录凭据')
     login_args.add_argument('--pickup', action='store_true', help='登录深圳图书馆之城，查询自取网点')
+    find_args = sub.add_parser('find', help='同时查询全市纸本馆藏和南图配送书目')
+    find_args.add_argument('keyword')
+    find_args.add_argument('--page', type=int, default=1)
     pickup_search_args = sub.add_parser('pickup-search', help='查询图书馆之城的纸本馆藏目录')
     pickup_search_args.add_argument('keyword')
     pickup_search_args.add_argument('--page', type=int, default=1)
@@ -397,6 +438,8 @@ def main(argv=None):
     args=parser.parse_args(argv)
     try:
         if args.cmd=='login': result=login(args.keychain, args.pickup)
+        elif args.cmd == 'find':
+            result = find_books(args.keyword, args.page)
         elif args.cmd == 'pickup-search':
             result = pickup_search(args.keyword, args.page)
         elif args.cmd == 'pickup-preview':

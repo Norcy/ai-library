@@ -1,5 +1,13 @@
 # AI Library
 
+## 查书
+
+```sh
+python3 library.py find '书名、作者或 ISBN'
+```
+
+一次查询会返回全市纸本馆藏和南图配送书目，可加 `--page 2` 翻页。先选版本，再用全市书目的编号查询自取网点，或用南图配送书目的编号查看送书到家的候选版本。书目命中只表示目录里有记录。
+
 ## 图书馆之城网点自取
 
 使用 `python3 library.py pickup-search '书名或 ISBN'` 查深圳纸本目录，必要时加 `--page 2`。用返回的 `recordId` 查馆藏和取书点。
