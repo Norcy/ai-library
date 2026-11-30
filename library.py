@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from urllib.parse import urlparse
@@ -27,8 +28,8 @@ def read_state():
     try: return json.loads((HOME/'session.json').read_text(encoding='utf-8'))
     except (OSError, ValueError): raise LibraryError('没有有效登录记录，请运行 login。') from None
 
-def login():
-    try: from playwright.sync_api import sync_playwright
+def login(use_keychain=False):
+    try: from playwright.sync_api import Error as PlaywrightError, sync_playwright
     except ImportError: raise LibraryError('请先安装 playwright 和 Chromium（见 README）。') from None
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False)
@@ -36,7 +37,28 @@ def login():
             context = browser.new_context()
             page = context.new_page()
             page.goto(AUTH, wait_until='domcontentloaded', timeout=60000)
-            print('请在打开的官方登录页输入读者证和密码，若出现验证码请本人完成。', file=sys.stderr)
+            if use_keychain:
+                # 只在统一认证站点填写钥匙串凭据，避免页面跳转后把读者密码交给其他站点。
+                target = urlparse(page.url)
+                if target.scheme != 'https' or target.netloc != 'www.szlib.org.cn':
+                    raise LibraryError('未打开深圳图书馆官方认证页，未读取钥匙串。')
+                keychain = Path.home() / 'Library/Keychains/MyAPIKey.keychain-db'
+                fields = [('NSLIB_READER_ID', '#username'), ('NSLIB_PASSWORD', '#password')]
+                for name, selector in fields:
+                    entry = subprocess.run(
+                        ['/usr/bin/security', 'find-generic-password', '-a', 'default', '-s', name, '-w', str(keychain)],
+                        capture_output=True, text=True,
+                    )
+                    if entry.returncode or not entry.stdout.strip():
+                        raise LibraryError(f'无法读取 MyAPIKey 条目 {name}，请确认已保存并解锁钥匙串。')
+                    try:
+                        page.locator(selector).fill(entry.stdout.rstrip('\n'))
+                    except PlaywrightError:
+                        # 自动填写失败时，浏览器的错误详情可能包含填写值，只提示失败字段。
+                        raise LibraryError(f'无法在官方登录页填写 {name}。') from None
+                print('已填写读者证和密码，请在官方页面完成验证码并登录。', file=sys.stderr)
+            else:
+                print('请在打开的官方登录页输入读者证和密码，若出现验证码请本人完成。', file=sys.stderr)
             deadline = time.monotonic()+300
             while time.monotonic()<deadline:
                 if page.is_closed(): raise LibraryError('登录页面已关闭。')
@@ -166,11 +188,12 @@ def main(argv=None):
     sub=parser.add_subparsers(dest='cmd',required=True)
     s=sub.add_parser('search'); s.add_argument('keyword'); s.add_argument('--page',type=int,default=1)
     d=sub.add_parser('detail'); d.add_argument('record_id',type=int)
-    sub.add_parser('login'); sub.add_parser('check-login')
+    sub.add_parser('login').add_argument('--keychain', action='store_true', help='从 macOS MyAPIKey 读取南图登录凭据')
+    sub.add_parser('check-login')
     b=sub.add_parser('borrow'); b.add_argument('keyword',nargs='?',default=''); b.add_argument('--record-id',type=int); b.add_argument('--submit',action='store_true',help='真实提交借阅订单；须获得用户明确授权')
     args=parser.parse_args(argv)
     try:
-        if args.cmd=='login': result=login()
+        if args.cmd=='login': result=login(args.keychain)
         elif args.cmd=='search': result=Client().search(args.keyword,args.page)
         elif args.cmd=='detail': result=Client().detail(args.record_id)
         elif args.cmd=='check-login': Client(read_state()).reader(); result={'logged_in':True}
