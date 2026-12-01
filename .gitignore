@@ -1,2 +1,13 @@
 /dist/
 __pycache__/
+.pytest_cache/
+.venv/
+venv/
+.env
+*.pyc
+session.json
+pickup-session.json
+browser-session.json
+orders/
+pickup-orders/
+setup.lock
