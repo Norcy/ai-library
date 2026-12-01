@@ -11,15 +11,19 @@ if [[ ! -t 0 ]]; then
     exit 1
 fi
 
-for name in NSLIB_READER_ID NSLIB_PASSWORD; do
-    if /usr/bin/security find-generic-password -a default -s "$name" "$keychain" >/dev/null 2>&1; then
-        print -- "$name 已存在，保留原值。"
-        continue
-    fi
-    if [[ "$name" == NSLIB_READER_ID ]]; then
+for name in AI_LIBRARY_ACCOUNT AI_LIBRARY_PASSWORD; do
+    if [[ "$name" == AI_LIBRARY_ACCOUNT ]]; then
         label=读者证号
+        legacy=NSLIB_READER_ID
     else
         label=密码
+        legacy=NSLIB_PASSWORD
+    fi
+    # 旧版录入的条目仍然可用，升级后无需重新输入。
+    if /usr/bin/security find-generic-password -a default -s "$name" "$keychain" >/dev/null 2>&1 ||
+       /usr/bin/security find-generic-password -a default -s "$legacy" "$keychain" >/dev/null 2>&1; then
+        print -- "$name 已配置，保留原值。"
+        continue
     fi
     read -rs "value?请输入深圳图书馆${label}（输入时不显示）：" && [[ -n "$value" ]] || exit 1
     print

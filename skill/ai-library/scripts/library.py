@@ -82,12 +82,16 @@ def keychain_credentials():
     finally:
         foundation.CFRelease(ref)
     values = []
-    for name in ('NSLIB_READER_ID', 'NSLIB_PASSWORD'):
+    for name, legacy in (('AI_LIBRARY_ACCOUNT', 'NSLIB_READER_ID'), ('AI_LIBRARY_PASSWORD', 'NSLIB_PASSWORD')):
         try:
-            entry = subprocess.run(
-                ['/usr/bin/security', 'find-generic-password', '-a', 'default', '-s', name, '-w', str(KEYCHAIN)],
-                capture_output=True, text=True, timeout=5,
-            )
+            # 只有新名称不存在时才读取旧名称，让旧版用户升级后仍可直接登录。
+            for service in (name, legacy):
+                entry = subprocess.run(
+                    ['/usr/bin/security', 'find-generic-password', '-a', 'default', '-s', service, '-w', str(KEYCHAIN)],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if entry.returncode != 44:
+                    break
         except subprocess.TimeoutExpired:
             raise LibraryError('MyAPIKey 未能免交互读取。') from None
         value = entry.stdout.rstrip('\n')
