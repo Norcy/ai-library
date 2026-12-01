@@ -11,7 +11,7 @@ skill="$HOME/.agents/skills/ai-library"
 "$skill/scripts/ai-library" login --pickup
 ```
 
-两项服务的官方会话独立保存，令牌有效时可直接使用。遇到会话过期，可加 `--reuse` 先尝试使用已保存的官方浏览器状态，过程可能短暂打开浏览器。官网仍要求认证时，请在弹出的页面完成。账号密码可以只在官网输入，也可以在本机终端运行 `scripts/credentials.command`，隐藏输入并存入 MyAPIKey。已有条目会保留。服务名为 `NSLIB_READER_ID` 和 `NSLIB_PASSWORD`，账户为 `default`。登录带 `--keychain` 时由程序在官网预填；验证码仍由用户完成。会话和预借记录默认在 `~/.shenzhen-library-ai`。
+两项服务的官方会话独立保存，令牌有效时可直接使用。遇到会话过期，可加 `--reuse` 先尝试使用已保存的官方浏览器状态，过程可能短暂打开浏览器。官网仍要求认证时，请在弹出的页面完成。账号密码可以只在官网输入，也可以在本机终端运行 `scripts/credentials.command`，隐藏输入并存入 MyAPIKey。已有条目会保留。服务名为 `NSLIB_READER_ID` 和 `NSLIB_PASSWORD`，账户为 `default`。登录带 `--keychain` 时先复用现有会话，必需时用已保存凭据提交一次官网表单。官网要求验证时由用户本人完成，钥匙串锁定时停止读取。会话和预借记录默认在 `~/.shenzhen-library-ai`。
 
 ```sh
 "$skill/scripts/ai-library" borrow --record-id 书目编号

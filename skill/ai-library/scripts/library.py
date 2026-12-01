@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from ctypes import CDLL, byref, c_char_p, c_int32, c_uint32, c_void_p, POINTER
 from datetime import datetime, timedelta
 from hashlib import sha256
 from html import unescape
@@ -30,6 +31,7 @@ PICKUP_AUTH = CITY + '/auth/oauth/authorize?' + urlencode({
 HOME = Path(os.environ.get('LIBRARY_STATE_DIR', Path.home()/'.shenzhen-library-ai'))
 PICKUP_SESSION = HOME / 'pickup-session.json'
 BROWSER_SESSION = HOME / 'browser-session.json'
+KEYCHAIN = Path.home() / 'Library/Keychains/MyAPIKey.keychain-db'
 
 class LibraryError(Exception): pass
 
@@ -58,12 +60,49 @@ def read_state():
     try: return json.loads((HOME/'session.json').read_text(encoding='utf-8'))
     except (OSError, ValueError): raise SessionExpired('没有有效登录记录，请运行 login。') from None
 
+def keychain_credentials():
+    if sys.platform != 'darwin' or not KEYCHAIN.is_file():
+        raise LibraryError('请先在本机终端运行 scripts/credentials.command 保存图书馆凭据。')
+    security = CDLL('/System/Library/Frameworks/Security.framework/Security')
+    foundation = CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    security.SecKeychainOpen.argtypes = [c_char_p, POINTER(c_void_p)]
+    security.SecKeychainOpen.restype = c_int32
+    security.SecKeychainGetStatus.argtypes = [c_void_p, POINTER(c_uint32)]
+    security.SecKeychainGetStatus.restype = c_int32
+    foundation.CFRelease.argtypes = [c_void_p]
+    foundation.CFRelease.restype = None
+    ref = c_void_p()
+    if security.SecKeychainOpen(os.fsencode(KEYCHAIN), byref(ref)):
+        raise LibraryError('无法打开 MyAPIKey 钥匙串。')
+    status = c_uint32()
+    try:
+        # 先检查解锁状态，避免系统的 security 命令弹出钥匙串解锁窗口。
+        if security.SecKeychainGetStatus(ref, byref(status)) or not status.value & 1:
+            raise LibraryError('MyAPIKey 钥匙串当前锁定或不可用，未尝试读取密码。')
+    finally:
+        foundation.CFRelease(ref)
+    values = []
+    for name in ('NSLIB_READER_ID', 'NSLIB_PASSWORD'):
+        try:
+            entry = subprocess.run(
+                ['/usr/bin/security', 'find-generic-password', '-a', 'default', '-s', name, '-w', str(KEYCHAIN)],
+                capture_output=True, text=True, timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            raise LibraryError('MyAPIKey 未能免交互读取。') from None
+        value = entry.stdout.rstrip('\n')
+        if entry.returncode or not value:
+            raise LibraryError(f'无法读取 {name}，请确认已用安全录入命令保存。')
+        values.append(value)
+    return values
+
+
 def login(use_keychain=False, pickup=False, reuse=False):
-    if reuse:
+    if reuse or use_keychain:
         try:
             return check_login(pickup)
         except SessionExpired:
-            if not BROWSER_SESSION.exists():
+            if reuse and not BROWSER_SESSION.exists():
                 raise SessionExpired('尚无可复用的浏览器会话，请在官网登录一次。') from None
 
     try:
@@ -117,20 +156,19 @@ def login(use_keychain=False, pickup=False, reuse=False):
                 if (not reuse and not prompted and parsed.scheme == 'https' and parsed.netloc == 'www.szlib.org.cn'
                         and page.locator('#username').is_visible()):
                     if use_keychain:
-                        keychain = Path.home() / 'Library/Keychains/MyAPIKey.keychain-db'
-                        for name, selector in [('NSLIB_READER_ID', '#username'), ('NSLIB_PASSWORD', '#password')]:
-                            entry = subprocess.run(
-                                ['/usr/bin/security', 'find-generic-password', '-a', 'default', '-s', name, '-w', str(keychain)],
-                                capture_output=True, text=True,
-                            )
-                            if entry.returncode or not entry.stdout.rstrip('\n'):
-                                raise LibraryError(f'无法读取 MyAPIKey 条目 {name}，请检查条目和钥匙串状态。')
-                            try:
-                                page.locator(selector).fill(entry.stdout.rstrip('\n'))
-                            except PlaywrightError:
-                                # 浏览器错误可能包含填写值，仅提示失败字段。
-                                raise LibraryError(f'无法在官方登录页填写 {name}。') from None
-                        print('已填写读者证号和密码，请在官网完成验证码并提交。', file=sys.stderr)
+                        username, password = keychain_credentials()
+                        try:
+                            page.locator('#username').fill(username)
+                            page.locator('#password').fill(password)
+                        finally:
+                            del username, password
+                        # 官网默认隐藏验证区域；出现身份验证时由用户完成，免重复填写凭据。
+                        if page.locator('#code1:visible, input[name*="captcha" i]:visible, input[name*="verify" i]:visible').count():
+                            print('官网要求本人验证，账号密码已填写。', file=sys.stderr)
+                        else:
+                            page.locator('#ff button[type="submit"]').click()
+                            deadline = time.monotonic() + 20
+                            print('已向官方登录表单提交一次，正在核对会话。', file=sys.stderr)
                     else:
                         print('请在官方页面登录，若出现验证码请本人完成。', file=sys.stderr)
                     prompted = True
@@ -553,7 +591,7 @@ def main(argv=None):
     d=sub.add_parser('detail'); d.add_argument('record_id',type=int)
     login_args = sub.add_parser('login')
     login_mode = login_args.add_mutually_exclusive_group()
-    login_mode.add_argument('--keychain', action='store_true', help='从 macOS MyAPIKey 读取读者登录凭据')
+    login_mode.add_argument('--keychain', action='store_true', help='优先复用会话，必要时用 MyAPIKey 自动登录')
     login_mode.add_argument('--reuse', action='store_true', help='尝试复用官方会话，全程无需输入密码或验证码')
     login_args.add_argument('--pickup', action='store_true', help='登录深圳图书馆之城，查询自取网点')
     find_args = sub.add_parser('find', help='同时查询全市纸本馆藏和南图配送书目')

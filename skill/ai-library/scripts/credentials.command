@@ -23,15 +23,6 @@ for name in NSLIB_READER_ID NSLIB_PASSWORD; do
     fi
     read -rs "value?请输入深圳图书馆${label}（输入时不显示）：" && [[ -n "$value" ]] || exit 1
     print
-    if [[ "$name" == NSLIB_PASSWORD ]]; then
-        read -rs 'repeat?请再输入一次密码：' || exit 1
-        print
-        if [[ "$value" != "$repeat" ]]; then
-            print -u2 -- '两次密码不一致，密码未保存。'
-            exit 1
-        fi
-        unset repeat
-    fi
     # 通过标准输入交给 security，避免凭据进入命令行参数和终端输出。
     hex=$(printf '%s' "$value" | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d '[:space:]')
     instruction="add-generic-password -a default -s $name -T /usr/bin/security -X $hex ${(qqq)keychain}"
