@@ -16,7 +16,7 @@ from tempfile import NamedTemporaryFile
 import time
 from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
 
 VERSION = '0.1.0'
@@ -29,6 +29,7 @@ PICKUP_AUTH = CITY + '/auth/oauth/authorize?' + urlencode({
     'eventsite': 'WWW-044005',
 })
 HOME = Path(os.environ.get('LIBRARY_STATE_DIR', Path.home()/'.shenzhen-library-ai'))
+DELIVERY_SESSION = HOME / 'session.json'
 PICKUP_SESSION = HOME / 'pickup-session.json'
 BROWSER_SESSION = HOME / 'browser-session.json'
 KEYCHAIN = Path.home() / 'Library/Keychains/MyAPIKey.keychain-db'
@@ -61,7 +62,7 @@ def private_write(path, data):
 
 
 def read_state():
-    try: return json.loads((HOME/'session.json').read_text(encoding='utf-8'))
+    try: return json.loads(DELIVERY_SESSION.read_text(encoding='utf-8'))
     except (OSError, ValueError): raise SessionExpired('没有有效登录记录，请运行 login。') from None
 
 def keychain_credentials():
@@ -148,18 +149,13 @@ def login(use_keychain=False, pickup=False, reuse=False):
                 if token and token != attempted_token:
                     attempted_token = token
                     try:
-                        if pickup:
-                            result = pickup_request('/opacservice/tokenLogin', {'token': token, 'client_id': 't1'})
-                            if result.get('readerno'):
-                                private_write(PICKUP_SESSION, {'token': token})
-                                private_write(BROWSER_SESSION, context.storage_state())
-                                return {'logged_in': True, 'service': '图书馆之城'}
-                        else:
-                            state = {'token': token, 'cookies': context.cookies([BASE])}
-                            Client(state).reader()
-                            private_write(HOME / 'session.json', state)
-                            private_write(BROWSER_SESSION, context.storage_state())
-                            return {'logged_in': True, 'service': '南图配送'}
+                        state = {'token': token}
+                        if not pickup:
+                            state['cookies'] = context.cookies([BASE])
+                        check_login(pickup, state)
+                        private_write(PICKUP_SESSION if pickup else DELIVERY_SESSION, state)
+                        private_write(BROWSER_SESSION, context.storage_state())
+                        return {'logged_in': True, 'service': '图书馆之城' if pickup else '南图配送'}
                     except SessionExpired:
                         # 旧令牌可能仍在浏览器里，等待官网重新签发，且只验证一次旧令牌。
                         pass
@@ -209,7 +205,7 @@ class Client:
         # 禁止重定向，避免把认证信息转发到意外主机。
         try:
             with build_opener(NoRedirect).open(req,timeout=20) as response: result=json.load(response)
-        except (OSError, ValueError, HTTPError, URLError) as exc:
+        except (OSError, ValueError) as exc:
             raise LibraryError(f'{method} 请求失败（{type(exc).__name__}）；写操作不自动重试。') from None
         if not isinstance(result,dict) or result.get('code')!=200:
             code=result.get('code') if isinstance(result,dict) else 'unknown'
@@ -280,18 +276,19 @@ def pickup_search(keyword, page):
 
 
 def find_books(keyword, page):
-    if not keyword.strip():
+    keyword = keyword.strip()
+    if not keyword:
         raise LibraryError('请输入书名、作者或 ISBN。')
+
     def lookup(query):
-        # 两个目录都有短暂请求失败的实测记录，只读检索可以重试一次。
-        try:
-            return query(keyword.strip(), page)
-        except LibraryError:
-            time.sleep(0.5)
-        try:
-            return query(keyword.strip(), page)
-        except LibraryError as error:
-            return {'error': str(error)}
+        # 两个目录都实测出现过短暂失败，只读检索可以重试一次。
+        for attempt in range(2):
+            try:
+                return query(keyword, page)
+            except LibraryError as error:
+                if attempt:
+                    return {'error': str(error)}
+                time.sleep(0.5)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         city = pool.submit(lookup, pickup_search)
@@ -456,13 +453,15 @@ def pickup_cancel(record_id):
     raise LibraryError('暂未从官网列表核实取消结果，请检查官网记录。')
 
 
-def select_book(data, keyword, record_id=None):
-    rows=data.get('data',[])
-    if record_id is not None: matches=[r for r in rows if str(r['recordId'])==str(record_id)]
-    else:
-        norm=lambda s: re.sub(r'[-\s]','',str(s)).casefold()
-        matches=[r for r in rows if norm(r['title'])==norm(keyword) or norm(r['isbn'].split('#')[0])==norm(keyword)]
-    if len(matches)!=1: raise LibraryError('未找到唯一精确匹配，请先 search 并用 --record-id 指定版本。')
+def select_book(data, keyword):
+    def normalize(value):
+        return re.sub(r'[-\s]', '', str(value)).casefold()
+
+    keyword = normalize(keyword)
+    matches = [book for book in data.get('data', [])
+               if normalize(book['title']) == keyword or normalize(book['isbn'].split('#')[0]) == keyword]
+    if len(matches) != 1:
+        raise LibraryError('未找到唯一精确匹配，请先 search 并用 --record-id 指定版本。')
     return matches[0]
 
 def select_address(addresses):
@@ -471,13 +470,12 @@ def select_address(addresses):
     if not defaults and len(addresses)==1: return addresses[0]
     raise LibraryError('没有唯一默认收货地址，请在南图预借平台设置。')
 
-def borrow(client, keyword, record_id=None, execute=False, state_dir=HOME, *, record_ids=()):
-    ids = (record_id,) if record_id is not None else record_ids
-    if ids:
-        if len(ids) > 6 or len(set(ids)) != len(ids):
+def borrow(client, keyword, *, execute, record_ids):
+    if record_ids:
+        if len(record_ids) > 6 or len(set(record_ids)) != len(record_ids):
             raise LibraryError('一次可预借最多 6 册，每个书目编号只填一次。')
         # 用详情确认书名和 ISBN，避免同名书或分卷选错。
-        books = [client.detail(book_id)['bookInfo'] for book_id in ids]
+        books = [client.detail(book_id)['bookInfo'] for book_id in record_ids]
     else:
         books = [select_book(client.search(keyword), keyword)]
     summary = [{key: book[key] for key in ('title', 'isbn', 'recordId')} for book in books]
@@ -501,18 +499,18 @@ def borrow(client, keyword, record_id=None, execute=False, state_dir=HOME, *, re
     previous_bills = {order['billNo'] for order in before}
     journals = {}
     started = False
-    folder = state_dir / 'orders'
+    folder = HOME / 'orders'
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         # 每册独占记录沿用单册的路径；合单与单册同时执行也不会重复提交同一本书。
-        for book in summary:
+        for edition_key, book in expected.items():
             key = sha256(f"{reader['readerId']}:{book['recordId']}".encode()).hexdigest()
             journal = folder / f'{key}.json'
             try:
                 fd = os.open(journal, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             except FileExistsError:
                 raise LibraryError('选中的书已有提交记录，请先在官网核实，避免重复借阅。') from None
-            journals[edition(book)] = journal
+            journals[edition_key] = journal
             with os.fdopen(fd, 'w', encoding='utf-8') as file:
                 json.dump({'status': 'pending', 'book': book}, file, ensure_ascii=False)
         selected = {str(book['recordId']) for book in summary}
@@ -570,7 +568,6 @@ def borrow(client, keyword, record_id=None, execute=False, state_dir=HOME, *, re
 
 
 def order_summary(pickup=False):
-    # 移动端和 Skill 只需要书目、状态与取书点，读者资料留在官方平台。
     if pickup:
         return {'orders': [
             {'recordId': row['metaid'], 'titles': [row['title']], 'status': row['status'], 'pickupPoint': row['loanaddr']}
@@ -583,13 +580,14 @@ def order_summary(pickup=False):
     ]}
 
 
-def check_login(pickup=False):
+def check_login(pickup=False, state=None):
     if pickup:
-        reader = pickup_request('/opacservice/tokenLogin', {'token': pickup_token(), 'client_id': 't1'})
+        token = pickup_token() if state is None else state['token']
+        reader = pickup_request('/opacservice/tokenLogin', {'token': token, 'client_id': 't1'})
         if not reader.get('readerno'):
             raise SessionExpired('网点自取会话已过期，请运行 login --pickup。')
     else:
-        Client(read_state()).reader()
+        Client(read_state() if state is None else state).reader()
     return {'logged_in': True}
 
 
