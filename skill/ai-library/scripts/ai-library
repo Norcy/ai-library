@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+state_dir=${LIBRARY_STATE_DIR:-"$HOME/.shenzhen-library-ai"}
+if [ -x "$state_dir/venv/bin/python" ]; then
+    exec "$state_dir/venv/bin/python" "$here/library.py" "$@"
+fi
+exec python3 "$here/library.py" "$@"

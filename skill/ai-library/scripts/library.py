@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
 import time
 from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -28,8 +29,13 @@ PICKUP_AUTH = CITY + '/auth/oauth/authorize?' + urlencode({
 })
 HOME = Path(os.environ.get('LIBRARY_STATE_DIR', Path.home()/'.shenzhen-library-ai'))
 PICKUP_SESSION = HOME / 'pickup-session.json'
+BROWSER_SESSION = HOME / 'browser-session.json'
 
 class LibraryError(Exception): pass
+
+
+class SessionExpired(LibraryError):
+    pass
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -37,81 +43,106 @@ class NoRedirect(HTTPRedirectHandler):
 
 def private_write(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False)
-    if os.name != 'nt': path.chmod(0o600)
+    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as file:
+        pending = Path(file.name)
+        try:
+            json.dump(data, file, ensure_ascii=False)
+            file.close()
+            # 会话文件写完整后再替换，取消登录或并行读取时仍能用原来的状态。
+            os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
+
 
 def read_state():
     try: return json.loads((HOME/'session.json').read_text(encoding='utf-8'))
-    except (OSError, ValueError): raise LibraryError('没有有效登录记录，请运行 login。') from None
+    except (OSError, ValueError): raise SessionExpired('没有有效登录记录，请运行 login。') from None
 
-def login(use_keychain=False, pickup=False):
-    try: from playwright.sync_api import Error as PlaywrightError, sync_playwright
-    except ImportError: raise LibraryError('请先安装 playwright 和 Chromium（见 README）。') from None
-    with sync_playwright() as p:
-        if getattr(sys, 'frozen', False) and not Path(p.chromium.executable_path).is_file():
-            # 发布包带浏览器驱动，首次登录只从 Playwright 官方渠道下载匹配的 Chromium。
-            print('首次登录，正在安装 Chromium。', file=sys.stderr)
-            browser_install = subprocess.run([sys.executable, '--install-browser'], stdout=sys.stderr)
-            if browser_install.returncode:
-                raise LibraryError('Chromium 未安装成功，请检查网络后重新运行 login。')
+def login(use_keychain=False, pickup=False, reuse=False):
+    if reuse:
         try:
+            return check_login(pickup)
+        except SessionExpired:
+            if not BROWSER_SESSION.exists():
+                raise SessionExpired('尚无可复用的浏览器会话，请在官网登录一次。') from None
+
+    try:
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
+    except ImportError:
+        raise LibraryError('请先运行 Skill 目录中的 scripts/setup.sh。') from None
+
+    with sync_playwright() as p:
+        try:
+            # 官网在本机的无头 Chromium 下返回空响应，自动恢复也使用普通浏览器。
             browser = p.chromium.launch(headless=False)
         except PlaywrightError:
-            raise LibraryError('Chromium 无法启动，请在桌面环境运行 login。') from None
+            raise LibraryError('Chromium 无法启动，请运行 scripts/setup.sh 检查依赖。') from None
         try:
-            context = browser.new_context()
+            context = browser.new_context(storage_state=BROWSER_SESSION if BROWSER_SESSION.is_file() else None)
             page = context.new_page()
-            page.goto(PICKUP_AUTH if pickup else AUTH, wait_until='domcontentloaded', timeout=60000)
-            if use_keychain:
-                # 只在统一认证站点填写钥匙串凭据，避免页面跳转后把读者密码交给其他站点。
-                target = urlparse(page.url)
-                if target.scheme != 'https' or target.netloc != 'www.szlib.org.cn':
-                    raise LibraryError('未打开深圳图书馆官方认证页，未读取钥匙串。')
-                keychain = Path.home() / 'Library/Keychains/MyAPIKey.keychain-db'
-                fields = [('NSLIB_READER_ID', '#username'), ('NSLIB_PASSWORD', '#password')]
-                for name, selector in fields:
-                    entry = subprocess.run(
-                        ['/usr/bin/security', 'find-generic-password', '-a', 'default', '-s', name, '-w', str(keychain)],
-                        capture_output=True, text=True,
-                    )
-                    if entry.returncode or not entry.stdout.strip():
-                        raise LibraryError(f'无法读取 MyAPIKey 条目 {name}，请确认已保存并解锁钥匙串。')
-                    try:
-                        page.locator(selector).fill(entry.stdout.rstrip('\n'))
-                    except PlaywrightError:
-                        # 自动填写失败时，浏览器的错误详情可能包含填写值，只提示失败字段。
-                        raise LibraryError(f'无法在官方登录页填写 {name}。') from None
-                print('已填写读者证和密码，请在官方页面完成验证码并登录。', file=sys.stderr)
-            else:
-                print('请在打开的官方登录页输入读者证和密码，若出现验证码请本人完成。', file=sys.stderr)
-            deadline = time.monotonic()+300
-            while time.monotonic()<deadline:
-                if page.is_closed(): raise LibraryError('登录页面已关闭。')
+            page.goto(PICKUP_AUTH if pickup else AUTH, wait_until='domcontentloaded', timeout=15000 if reuse else 60000)
+            attempted_token = None
+            prompted = False
+            deadline = time.monotonic() + (12 if reuse else 300)
+            while time.monotonic() < deadline:
+                if page.is_closed():
+                    raise LibraryError('登录页面已关闭。')
                 parsed = urlparse(page.url)
+                token = None
                 if pickup:
-                    # 全市目录与南图快递使用不同会话，避免把南图令牌发给统一目录。
-                    for cookie in context.cookies([CITY + '/opac/']):
-                        if cookie['name'] == 'accessToken_szlib' and cookie['value']:
-                            token = cookie['value']
+                    token = next((cookie['value'] for cookie in context.cookies([CITY + '/opac/'])
+                                  if cookie['name'] == 'accessToken_szlib' and cookie['value']), None)
+                elif parsed.scheme == 'https' and parsed.netloc == 'yjk.nslib.cn:8988':
+                    info = page.evaluate('JSON.parse(localStorage.getItem("userInfo") || "{}")')
+                    if info.get('flag'):
+                        token = info.get('token')
+                if token and token != attempted_token:
+                    attempted_token = token
+                    try:
+                        if pickup:
                             result = pickup_request('/opacservice/tokenLogin', {'token': token, 'client_id': 't1'})
-                            if not result.get('readerno'):
-                                raise LibraryError('图书馆之城未确认登录，请重新登录。')
-                            private_write(PICKUP_SESSION, {'token': token})
-                            return {'logged_in': True, 'service': '图书馆之城'}
-                elif parsed.scheme=='https' and parsed.netloc=='yjk.nslib.cn:8988':
-                    try: info = page.evaluate('JSON.parse(localStorage.getItem("userInfo") || "{}")')
-                    except Exception: info = {}
-                    if info.get('flag') and info.get('token'):
-                        state = {'token':info['token'], 'cookies':context.cookies([BASE])}
-                        # 验证会话确实可用再保存，不把账号或密码写进文件。
-                        Client(state).reader()
-                        private_write(HOME/'session.json', state)
-                        return {'logged_in':True}
+                            if result.get('readerno'):
+                                private_write(PICKUP_SESSION, {'token': token})
+                                private_write(BROWSER_SESSION, context.storage_state())
+                                return {'logged_in': True, 'service': '图书馆之城'}
+                        else:
+                            state = {'token': token, 'cookies': context.cookies([BASE])}
+                            Client(state).reader()
+                            private_write(HOME / 'session.json', state)
+                            private_write(BROWSER_SESSION, context.storage_state())
+                            return {'logged_in': True, 'service': '南图配送'}
+                    except SessionExpired:
+                        # 旧令牌可能仍在浏览器里，等待官网重新签发，且只验证一次旧令牌。
+                        pass
+                if (not reuse and not prompted and parsed.scheme == 'https' and parsed.netloc == 'www.szlib.org.cn'
+                        and page.locator('#username').is_visible()):
+                    if use_keychain:
+                        keychain = Path.home() / 'Library/Keychains/MyAPIKey.keychain-db'
+                        for name, selector in [('NSLIB_READER_ID', '#username'), ('NSLIB_PASSWORD', '#password')]:
+                            entry = subprocess.run(
+                                ['/usr/bin/security', 'find-generic-password', '-a', 'default', '-s', name, '-w', str(keychain)],
+                                capture_output=True, text=True,
+                            )
+                            if entry.returncode or not entry.stdout.rstrip('\n'):
+                                raise LibraryError(f'无法读取 MyAPIKey 条目 {name}，请检查条目和钥匙串状态。')
+                            try:
+                                page.locator(selector).fill(entry.stdout.rstrip('\n'))
+                            except PlaywrightError:
+                                # 浏览器错误可能包含填写值，仅提示失败字段。
+                                raise LibraryError(f'无法在官方登录页填写 {name}。') from None
+                        print('已填写读者证号和密码，请在官网完成验证码并提交。', file=sys.stderr)
+                    else:
+                        print('请在官方页面登录，若出现验证码请本人完成。', file=sys.stderr)
+                    prompted = True
                 page.wait_for_timeout(800)
+            if reuse:
+                raise SessionExpired('官网未通过已保存的会话恢复登录，需要在官方页面认证。')
             raise LibraryError('登录未完成或认证超时。')
-        finally: browser.close()
+        except PlaywrightError:
+            raise LibraryError('无法读取官方登录页面，请检查网络或稍后重试。') from None
+        finally:
+            browser.close()
+
 
 class Client:
     def __init__(self, state=None): self.state=state or {}
@@ -135,7 +166,7 @@ class Client:
         if not isinstance(result,dict) or result.get('code')!=200:
             code=result.get('code') if isinstance(result,dict) else 'unknown'
             if self.state.get('token') and code == 502:
-                raise LibraryError('南图配送会话已过期，请运行 login 重新登录。')
+                raise SessionExpired('南图配送会话已过期，请运行 login 重新登录。')
             raise LibraryError(f'业务请求失败（code={code}）；如已登录，请核查会话或平台服务。')
         return result.get('data')
     def search(self, keyword, page=1, size=10):
@@ -175,7 +206,7 @@ def pickup_request(path, query):
             return json.load(response)
     except HTTPError as error:
         if error.code in (401, 403):
-            raise LibraryError('图书馆之城会话无法使用，请运行 login --pickup。') from None
+            raise SessionExpired('图书馆之城会话无法使用，请运行 login --pickup。') from None
         raise LibraryError(f'图书馆之城请求失败（HTTP {error.code}）。') from None
     except (OSError, ValueError):
         raise LibraryError('图书馆之城请求失败，请核对官网状态。') from None
@@ -236,7 +267,7 @@ def pickup_token():
     try:
         return json.loads(PICKUP_SESSION.read_text(encoding='utf-8'))['token']
     except (OSError, ValueError, KeyError):
-        raise LibraryError('请先运行 login --pickup 登录图书馆之城。') from None
+        raise SessionExpired('请先运行 login --pickup 登录图书馆之城。') from None
 
 
 def pickup_preview(record_id, point_id=None):
@@ -504,6 +535,16 @@ def order_summary(pickup=False):
     ]}
 
 
+def check_login(pickup=False):
+    if pickup:
+        reader = pickup_request('/opacservice/tokenLogin', {'token': pickup_token(), 'client_id': 't1'})
+        if not reader.get('readerno'):
+            raise SessionExpired('网点自取会话已过期，请运行 login --pickup。')
+    else:
+        Client(read_state()).reader()
+    return {'logged_in': True}
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(prog='ai-library', description='南图预借与深圳图书馆之城网点自取')
     parser.add_argument('--version', action='version', version=VERSION)
@@ -511,7 +552,9 @@ def main(argv=None):
     s=sub.add_parser('search'); s.add_argument('keyword'); s.add_argument('--page',type=int,default=1)
     d=sub.add_parser('detail'); d.add_argument('record_id',type=int)
     login_args = sub.add_parser('login')
-    login_args.add_argument('--keychain', action='store_true', help='从 macOS MyAPIKey 读取读者登录凭据')
+    login_mode = login_args.add_mutually_exclusive_group()
+    login_mode.add_argument('--keychain', action='store_true', help='从 macOS MyAPIKey 读取读者登录凭据')
+    login_mode.add_argument('--reuse', action='store_true', help='尝试复用官方会话，全程无需输入密码或验证码')
     login_args.add_argument('--pickup', action='store_true', help='登录深圳图书馆之城，查询自取网点')
     find_args = sub.add_parser('find', help='同时查询全市纸本馆藏和南图配送书目')
     find_args.add_argument('keyword')
@@ -528,11 +571,11 @@ def main(argv=None):
     sub.add_parser('pickup-cancel', help='取消指定书目的一条待受理预借').add_argument('record_id', type=int)
     orders_args = sub.add_parser('orders', help='查询读者订单摘要')
     orders_args.add_argument('--pickup', action='store_true', help='查询网点自取记录')
-    sub.add_parser('check-login')
+    sub.add_parser('check-login').add_argument('--pickup', action='store_true', help='检查网点自取会话')
     b=sub.add_parser('borrow'); b.add_argument('keyword',nargs='?',default=''); b.add_argument('--record-id', type=int, action='append', help='可重复指定多个书目编号以合单'); b.add_argument('--submit',action='store_true',help='真实提交借阅订单；须获得用户明确授权')
     args=parser.parse_args(argv)
     try:
-        if args.cmd=='login': result=login(args.keychain, args.pickup)
+        if args.cmd=='login': result=login(args.keychain, args.pickup, args.reuse)
         elif args.cmd == 'find':
             result = find_books(args.keyword, args.page)
         elif args.cmd == 'pickup-search':
@@ -547,7 +590,8 @@ def main(argv=None):
         elif args.cmd=='detail': result=Client().detail(args.record_id)
         elif args.cmd == 'orders':
             result = order_summary(args.pickup)
-        elif args.cmd=='check-login': Client(read_state()).reader(); result={'logged_in':True}
+        elif args.cmd == 'check-login':
+            result = check_login(args.pickup)
         else:
             if not args.keyword and args.record_id is None: raise LibraryError('必须提供书名、ISBN或书目ID。')
             result=borrow(Client(read_state()) if args.submit else Client(), args.keyword, execute=args.submit, record_ids=args.record_id or ())
