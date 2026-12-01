@@ -3,7 +3,25 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 state_dir=${LIBRARY_STATE_DIR:-"$HOME/.shenzhen-library-ai"}
-if [ -x "$state_dir/venv/bin/python" ]; then
-    exec "$state_dir/venv/bin/python" "$here/library.py" "$@"
+python="$state_dir/venv/bin/python"
+if [ ! -x "$python" ]; then
+    python=${AI_LIBRARY_PYTHON:-python3}
 fi
-exec python3 "$here/library.py" "$@"
+if ! command -v "$python" >/dev/null 2>&1; then
+    printf '%s\n' 'AI Library 需要 Python 3.9 或更新版本；登录需要 Python 3.10 或更新版本。' >&2
+    exit 1
+fi
+if [ "${1:-}" != login ]; then
+    exec "$python" "$here/library.py" "$@"
+fi
+
+# 登录先复用会话；只有返回 78 才补齐浏览器依赖，并重试一次。
+status=0
+"$python" "$here/library.py" "$@" || status=$?
+if [ "$status" -ne 78 ]; then
+    exit "$status"
+fi
+
+printf '%s\n' '正在准备图书馆登录所需的浏览器，首次使用可能需要几分钟。' >&2
+"$here/setup.sh" >&2 || exit 1
+exec "$state_dir/venv/bin/python" "$here/library.py" "$@"

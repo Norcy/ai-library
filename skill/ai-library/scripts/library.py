@@ -39,6 +39,10 @@ class LibraryError(Exception): pass
 class SessionExpired(LibraryError):
     pass
 
+class BrowserSetupRequired(LibraryError):
+    pass
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -62,7 +66,7 @@ def read_state():
 
 def keychain_credentials():
     if sys.platform != 'darwin' or not KEYCHAIN.is_file():
-        raise LibraryError('请先在本机终端运行 scripts/credentials.command 保存图书馆凭据。')
+        raise LibraryError('尚未配置 MyAPIKey 自动登录，可以使用官网登录。')
     security = CDLL('/System/Library/Frameworks/Security.framework/Security')
     foundation = CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
     security.SecKeychainOpen.argtypes = [c_char_p, POINTER(c_void_p)]
@@ -96,7 +100,7 @@ def keychain_credentials():
             raise LibraryError('MyAPIKey 未能免交互读取。') from None
         value = entry.stdout.rstrip('\n')
         if entry.returncode or not value:
-            raise LibraryError(f'无法读取 {name}，请确认已用安全录入命令保存。')
+            raise LibraryError(f'无法读取 {name}，可以使用官网登录。')
         values.append(value)
     return values
 
@@ -112,14 +116,16 @@ def login(use_keychain=False, pickup=False, reuse=False):
     try:
         from playwright.sync_api import Error as PlaywrightError, sync_playwright
     except ImportError:
-        raise LibraryError('请先运行 Skill 目录中的 scripts/setup.sh。') from None
+        raise BrowserSetupRequired from None
 
     with sync_playwright() as p:
+        if not Path(p.chromium.executable_path).is_file():
+            raise BrowserSetupRequired
         try:
             # 官网在本机的无头 Chromium 下返回空响应，自动恢复也使用普通浏览器。
             browser = p.chromium.launch(headless=False)
         except PlaywrightError:
-            raise LibraryError('Chromium 无法启动，请运行 scripts/setup.sh 检查依赖。') from None
+            raise LibraryError('Chromium 无法启动，请确认当前设备能打开浏览器窗口。') from None
         try:
             context = browser.new_context(storage_state=BROWSER_SESSION if BROWSER_SESSION.is_file() else None)
             page = context.new_page()
@@ -638,6 +644,8 @@ def main(argv=None):
             if not args.keyword and args.record_id is None: raise LibraryError('必须提供书名、ISBN或书目ID。')
             result=borrow(Client(read_state()) if args.submit else Client(), args.keyword, execute=args.submit, record_ids=args.record_id or ())
         print(json.dumps(result,ensure_ascii=False,indent=2)); return 0
+    except BrowserSetupRequired:
+        return 78
     except (LibraryError,KeyError,TypeError,ValueError,OSError) as e:
         print(json.dumps({'error':str(e) if isinstance(e,LibraryError) else '响应格式或本地状态异常；请核实平台状态。'},ensure_ascii=False),file=sys.stderr); return 1
 
